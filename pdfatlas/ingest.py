@@ -36,6 +36,7 @@ CREATE INDEX IF NOT EXISTS images_topic ON images(topic, id);
 CREATE INDEX IF NOT EXISTS docs_coll ON docs(collection, doc_id);
 CREATE INDEX IF NOT EXISTS docs_topic ON docs(topic, doc_id);
 CREATE INDEX IF NOT EXISTS docs_vrow ON docs(vrow);
+CREATE INDEX IF NOT EXISTS docs_path ON docs(path);
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(text, content='chunks', content_rowid='id',
     tokenize='unicode61 remove_diacritics 2');
 """
