@@ -351,3 +351,4 @@ mark{background:var(--red-soft);color:var(--fg);box-shadow:inset 0 -1px 0 var(--
 #srclist .n{max-width:55%;overflow:hidden;text-overflow:ellipsis}
 .lasso-saved{align-self:center;color:var(--dim);font-size:11px;text-shadow:0 0 6px #000}
 .lasso-warn{color:#ffb020}
+.sec[hidden],nav li[hidden]{display:none}
