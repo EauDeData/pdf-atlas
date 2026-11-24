@@ -4,6 +4,7 @@ Everything the browser sees is paginated server-side (offset/cursor + small page
 never shipped. The only bulk payloads are the 2D maps, sent as compact binary (≈10 bytes / point).
 """
 import json
+import zipfile
 import os
 import sqlite3
 import struct
@@ -22,6 +23,64 @@ from pydantic import BaseModel, Field
 
 from . import config as C
 from . import admin, labels, tasks
+
+
+# MinerU zips that were packed into big tars on storage (agripipe/pack.py): when a zip is no longer at its
+# path, it is read straight out of its tar, at the offset the tar's .tsv gives (member, offset, size, source)
+TAR_DIRS = [d for d in os.environ.get("PDFATLAS_TARS", "").split(":") if d]
+_tar_index, _tar_lock = None, threading.Lock()
+
+
+def _tar_lookup(path):
+    global _tar_index
+    with _tar_lock:
+        if _tar_index is None:
+            idx = {}
+            for d in TAR_DIRS:
+                for tsv in sorted(Path(d).glob("*.tsv")):
+                    tar = str(tsv.with_suffix(".tar"))
+                    for line in open(tsv, encoding="utf-8"):
+                        _, off, size, src = line.rstrip("\n").split("\t")
+                        idx[src] = (tar, int(off), int(size))
+            _tar_index = idx
+    return _tar_index.get(path)
+
+
+class _Slice:
+    """Read-only file object over bytes [start, start+size) of a file (one member of a plain tar)."""
+    def __init__(self, path, start, size):
+        self.f, self.start, self.size, self.pos = open(path, "rb"), start, size, 0
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, off, whence=0):
+        self.pos = max(0, min(self.size, {0: off, 1: self.pos + off, 2: self.size + off}[whence]))
+        return self.pos
+
+    def read(self, n=-1):
+        n = self.size - self.pos if n is None or n < 0 else min(n, self.size - self.pos)
+        self.f.seek(self.start + self.pos)
+        b = self.f.read(n)
+        self.pos += len(b)
+        return b
+
+    def close(self):
+        self.f.close()
+
+
+def _open_zip(path):
+    if os.path.exists(path) or not TAR_DIRS:
+        return zipfile.ZipFile(path)
+    hit = _tar_lookup(path)
+    if not hit:
+        raise FileNotFoundError(path)
+    zf = zipfile.ZipFile(_Slice(*hit))
+    zf._filePassed = 0          # so closing the ZipFile also closes the slice's file handle
+    return zf
 
 STATIC = Path(__file__).parent / "static"
 app = FastAPI(title="PDF Atlas")
@@ -307,8 +366,9 @@ def _map_bin(kind):
     elif kind == "tasks":
         tc = tdb()
         has = tc and tc.execute("SELECT 1 FROM sqlite_master WHERE name='task_map'").fetchone()
-        rows = tc.execute("SELECT m.id, m.mx, m.my, m.topic, d.collection FROM task_map m JOIN tasks t ON t.id = m.id "
-                          "JOIN a.docs d ON d.path = t.path").fetchall() if has else []
+        # CROSS JOIN keeps task_map (~50 k rows) as the outer loop; left alone, SQLite walks all the tasks (60 M)
+        rows = tc.execute("SELECT m.id, m.mx, m.my, m.topic, d.collection FROM task_map m CROSS JOIN tasks t "
+                          "ON t.id = m.id JOIN a.docs d ON d.path = t.path").fetchall() if has else []
         extra = np.array([colls.get(r[4], 255) for r in rows], np.uint8)
     else:
         rows = con.execute("SELECT i.id, i.mx, i.my, i.topic, d.collection FROM images i JOIN docs d USING(doc_id) "
@@ -325,10 +385,43 @@ def map_bin(kind: str):
     if kind not in ("docs", "images", "tasks"):
         raise HTTPException(404)
     ensure()
+    return Response(_map_cached(kind), media_type="application/octet-stream", headers={"Cache-Control": "no-cache"})
+
+
+def _map_version(kind):
+    """Changes when the data behind a map changes (the databases or their WAL files are written)."""
+    files = [C.DB, Path(f"{C.DB}-wal")] + ([tasks.DB, Path(f"{tasks.DB}-wal")] if kind == "tasks" else [])
+    return tuple(f.stat().st_mtime if f.exists() else 0 for f in files)
+
+
+_MAP_LOCK = threading.Lock()
+
+
+def _map_cached(kind):
+    """The map, rebuilt only when its data changed (checked at most every 30 s): while the pipeline is still
+    ingesting it grows; once it is done, every request is served from memory."""
     c = _MAPS.get(kind)
-    if c is None or time.time() - c[0] > 30:  # the map grows: rebuild at most every 30 s
-        c = _MAPS[kind] = (time.time(), _map_bin(kind))
-    return Response(c[1], media_type="application/octet-stream", headers={"Cache-Control": "no-cache"})
+    if c is not None and time.time() - c[0] < 30:
+        return c[2]
+    with _MAP_LOCK:                                    # one rebuild at a time, not one per waiting request
+        c = _MAPS.get(kind)
+        v = _map_version(kind)
+        if c is None or c[1] != v:
+            c = (time.time(), v, _map_bin(kind))
+        else:
+            c = (time.time(), v, c[2])
+        _MAPS[kind] = c
+        return c[2]
+
+
+def _prewarm_maps():
+    """Build the three maps when the server starts, so the first visitor does not wait for them."""
+    for kind in ("docs", "images", "tasks"):
+        try:
+            if C.DB.exists():
+                _map_cached(kind)
+        except Exception:
+            pass
 
 
 @app.get("/api/search")
@@ -599,13 +692,36 @@ def tdb():
     return c
 
 
+def _light(c):
+    """Light import (tasks.py --from-xml): task texts are regenerated from the document's XML on demand."""
+    return c.execute("SELECT 1 FROM sqlite_master WHERE name='tlight'").fetchone() is not None
+
+
+def _dm_path(c):
+    r = c.execute("SELECT v FROM meta WHERE k='docmaestro'").fetchone()
+    return (r[0] if r else "") or None
+
+
+def _texts(c, dm_doc, task, ord_):
+    """(input, target) of a task whose text was not stored."""
+    x = c.execute("SELECT xml FROM tdocs WHERE dm_doc=?", (dm_doc,)).fetchone()
+    if not x:
+        return "", ""
+    try:
+        return tasks.task_text(x[0], dm_doc, task, int(ord_), docmaestro=_dm_path(c))
+    except Exception:
+        return "", ""
+
+
 @app.get("/api/tasks/types")
 def task_types():
     c = tdb()
     if c is None:
         return dict(types=[], total=0)
-    rows = c.execute("SELECT task, count(*) n FROM tasks GROUP BY task ORDER BY n DESC").fetchall()
-    return dict(types=[dict(task=r[0], n=r[1]) for r in rows], total=sum(r[1] for r in rows))
+    rows = c.execute("SELECT task, n FROM tcounts ORDER BY n DESC" if _light(c) else
+                     "SELECT task, count(*) n FROM tasks GROUP BY task ORDER BY n DESC").fetchall()
+    docs = c.execute("SELECT count(*) FROM tdocs" if _light(c) else "SELECT count(DISTINCT path) FROM tasks").fetchone()[0]
+    return dict(types=[dict(task=r[0], n=r[1]) for r in rows], total=sum(r[1] for r in rows), docs=docs)
 
 
 @app.get("/api/tasks")
@@ -622,6 +738,10 @@ def search_tasks(q: str = "", task: str = "", offset: int = 0, limit: int = Quer
         w.append("t.task=?"); p.append(task)
     where = " AND ".join(w) or "1"
     cols = "t.id, t.task, t.page, t.pages, t.figures, t.region, d.doc_id"
+    light = _light(c)
+    if q and light:
+        raise HTTPException(400, "word search inside tasks is not available here (light import): "
+                                 "browse by type, or search the passages")
     if q:
         sql = f"""
           WITH m AS (SELECT rowid id, rank, snippet(tasks_fts, 0, char(2), char(3), ' … ', 30) si,
@@ -631,7 +751,7 @@ def search_tasks(q: str = "", task: str = "", offset: int = 0, limit: int = Quer
           WHERE {where} ORDER BY m.rank LIMIT ? OFFSET ?"""
         args = [_fts_query(q), *p, limit + 1, offset]
     else:
-        sql = f"""SELECT {cols}, substr(t.input, 1, 400), substr(t.target, 1, 400)
+        sql = f"""SELECT {cols}, substr(t.input, 1, 400), substr(t.target, 1, 400), t.dm_doc, t.key
                   FROM tasks t JOIN a.docs d ON d.path = t.path WHERE {where} ORDER BY t.id LIMIT ? OFFSET ?"""
         args = [*p, limit + 1, offset]
     try:
@@ -640,6 +760,8 @@ def search_tasks(q: str = "", task: str = "", offset: int = 0, limit: int = Quer
         raise HTTPException(400, f"bad query: {e}")
     has_more = len(rows) > limit
     rows = rows[:limit]
+    if light:                    # texts regenerated from the XML for the 20 tasks on screen
+        rows = [(*r[:7], *[x[:400] for x in _texts(c, r[9], r[1], r[10])]) if r[7] is None else r[:9] for r in rows]
     docs = docs_by_id({r[6] for r in rows})
     items = [dict(task=dict(id=r[0], task=r[1], page=r[2], pages=json.loads(r[3]), n_figures=len(json.loads(r[4])),
                             region=json.loads(r[5]) if r[5] else None, input=r[7] or "", target=r[8] or ""),
@@ -656,8 +778,12 @@ def task_one(task_id: int):
                         "FROM tasks t JOIN a.docs d ON d.path = t.path WHERE t.id=?", (task_id,)).fetchone()
     if not r:
         raise HTTPException(404)
+    inp, tgt = r[6], r[7]
+    if inp is None and _light(c):
+        dm_doc = c.execute("SELECT dm_doc FROM tasks WHERE id=?", (task_id,)).fetchone()[0]
+        inp, tgt = _texts(c, dm_doc, r[1], r[9])
     return dict(id=r[0], task=r[1], page=r[2], pages=json.loads(r[3]), n_figures=len(json.loads(r[4])),
-                region=json.loads(r[5]) if r[5] else None, input=r[6] or "", target=r[7] or "", doc_id=r[8], key=r[9])
+                region=json.loads(r[5]) if r[5] else None, input=inp or "", target=tgt or "", doc_id=r[8], key=r[9])
 
 
 @app.get("/api/doc/{doc_id}/tasks")
@@ -671,8 +797,16 @@ def doc_tasks(doc_id: int, limit: int = Query(3000, le=10000)):
         raise HTTPException(404)
     types = c.execute("SELECT task, count(*) FROM tasks WHERE path=? GROUP BY task ORDER BY count(*) DESC",
                       (path[0],)).fetchall()
-    rows = c.execute("SELECT id, task, page, figures, substr(target, 1, 600) FROM tasks WHERE path=? "
+    rows = c.execute("SELECT id, task, page, figures, substr(target, 1, 600), dm_doc, key FROM tasks WHERE path=? "
                      "ORDER BY task, page, id LIMIT ?", (path[0], limit)).fetchall()
+    if rows and _light(c):       # previews: the whole document composed once (cached)
+        x = c.execute("SELECT xml FROM tdocs WHERE dm_doc=?", (rows[0][5],)).fetchone()
+        try:
+            allp = tasks.doc_payloads(x[0], rows[0][5], docmaestro=_dm_path(c)) if x else {}
+        except Exception:
+            allp = {}
+        rows = [(*r[:4], tasks._io(allp[r[1]][r[6]])[1][:600] if r[1] in allp and r[6] < len(allp[r[1]]) else "")
+                for r in rows]
     items = [dict(id=r[0], task=r[1], page=r[2], n_figures=len(json.loads(r[3])),
                   preview=" ".join(tasks._content(r[4]).split())[:140]) for r in rows]
     return dict(types=[dict(task=t, n=n) for t, n in types], items=items, total=sum(n for _, n in types))
@@ -684,10 +818,21 @@ def task_crop(task_id: int, k: int):
     c = tdb()
     r = c and c.execute("SELECT dm_doc, figures FROM tasks WHERE id=?", (task_id,)).fetchone()
     root = c and c.execute("SELECT v FROM meta WHERE k='crops'").fetchone()
-    if not r or not root or not root[0]:
+    if not r:
         raise HTTPException(404)
     figs = json.loads(r[1])
     if not 0 <= k < len(figs):
+        raise HTTPException(404)
+    if (not root or not root[0]) and _light(c):          # light import: straight from the MinerU zip
+        z = c.execute("SELECT zip FROM tdocs WHERE dm_doc=?", (r[0],)).fetchone()
+        if not z or not z[0] or not figs[k].startswith("images/") or ".." in figs[k]:
+            raise HTTPException(404)
+        try:
+            with _open_zip(z[0]) as zf:
+                return Response(zf.read(figs[k]), media_type="image/jpeg", headers=IMG_HEADERS)
+        except (KeyError, OSError, zipfile.BadZipFile):
+            raise HTTPException(404)
+    if not root or not root[0]:
         raise HTTPException(404)
     base = (Path(root[0]) / r[0]).resolve()
     f = (base / figs[k]).resolve()
@@ -926,3 +1071,8 @@ def index():
 
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+# last, once every function the maps need is defined; only in the server process, not in the render workers
+import multiprocessing as _mp
+if _mp.current_process().name == "MainProcess":
+    threading.Thread(target=_prewarm_maps, daemon=True, name="prewarm-maps").start()

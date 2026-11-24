@@ -7,6 +7,7 @@ WORK/tasks.sqlite so the explorer can list and search them like documents and fi
 page it comes from:
 
     python -m pdfatlas.tasks --import /path/to/doctasks-json [--crops /path/to/processed]
+    python -m pdfatlas.tasks --from-xml XML_ROOT... [--zips best.tsv] [--workers 8]   # light: no task texts stored
     python -m pdfatlas.tasks --map [--gpu 3]     # the tasks map (1 task in 32, like the figure map)
 
 --crops is DocMaestro's extraction tree (the `<doc_id>/images/...` figure crops), only needed to show crops.
@@ -148,6 +149,169 @@ def import_tasks(root, crops=None):
         print(f"{len(missing)} DocMaestro documents match no PDF in the catalogue, e.g. {missing[:3]}")
 
 
+# ---------------------------------------------------------------------------------------------- light mode
+# For a whole corpus (tens of millions of tasks) the task texts are not stored: DocMaestro's composers are
+# deterministic (seed = f(global seed, doc_id, task)), so a task's input/target is regenerated from the document's
+# XML when it is opened (~0.1 s per document). Stored per task: document, type, page, its position among that
+# document's tasks of that type, the pages/figures it shows and its region. Only a sample (1 in LIGHT_MOD, chosen
+# by key) keeps its text, for the map. Word search inside task texts needs the full import (--import).
+
+LIGHT_MOD = 1024     # ~60 k of 60 M tasks keep their text, for the map
+SEED = 42            # run_doctasks.py's default seed
+LIGHT_SCHEMA = """
+CREATE TABLE tdocs(doc INTEGER PRIMARY KEY, path TEXT, dm_doc TEXT, xml TEXT, zip TEXT);
+CREATE INDEX tdocs_path ON tdocs(path);
+CREATE INDEX tdocs_dm ON tdocs(dm_doc);
+CREATE TABLE tlight(id INTEGER PRIMARY KEY, doc INTEGER, task TEXT, page INTEGER, ord INTEGER, pages TEXT,
+    figures TEXT, region TEXT, input TEXT, target TEXT);
+CREATE INDEX tlight_task ON tlight(task, id);
+CREATE INDEX tlight_doc ON tlight(doc, page);
+CREATE VIEW tasks AS SELECT t.id, d.path, d.dm_doc, t.task, t.page, t.ord AS key, t.input, t.target,
+    COALESCE(t.pages, '[' || t.page || ']') AS pages, COALESCE(t.figures, '[]') AS figures, t.region
+    FROM tlight t JOIN tdocs d ON d.doc = t.doc;
+CREATE TABLE tcounts(task TEXT PRIMARY KEY, n INTEGER);
+CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
+"""
+_REG = None
+
+
+def registry(docmaestro=None):
+    """DocMaestro's task registry (its src/ only needs the standard library)."""
+    global _REG
+    if _REG is None:
+        import sys
+        src = Path(docmaestro or os.environ.get("PDFATLAS_DOCMAESTRO", "~/DocMaestro")).expanduser() / "src"
+        if str(src) not in sys.path:
+            sys.path.insert(0, str(src))
+        from doc_maestro.task_composer import registry as reg
+        _REG = reg
+    return _REG
+
+
+def document_seed(seed, doc_id, task_name):
+    """Same as DocMaestro's scripts/run_doctasks.py, so the tasks are the ones its --json-out writes."""
+    import hashlib
+    return int.from_bytes(hashlib.sha1(f"{seed}|{doc_id}|{task_name}".encode("utf-8")).digest()[:8], "big")
+
+
+def compose(xml_path, doc_id, only=None, docmaestro=None):
+    """-> {task: [payload, ...]} for one document, as run_doctasks.process_xml produces them."""
+    import warnings
+    import xml.etree.ElementTree as ET
+    reg = registry(docmaestro)
+    root = ET.parse(xml_path).getroot()
+    out = {}
+    for name in (only or list(reg.REGISTRY)):
+        spec = reg.REGISTRY[name]
+        cfg = {**spec.default_config}
+        if "seed" in cfg:
+            cfg["seed"] = document_seed(SEED, doc_id, name)
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                out[name] = [s.payload for s in spec.composer_factory(**cfg).compose_document(root, Path(xml_path).parent,
+                                                                                               doc_id=doc_id)]
+        except Exception:                       # a composer that fails on one document: no tasks of that type
+            out[name] = []
+    return out
+
+
+def _io(s):
+    return _text(s.get("input.json", s.get("input.txt"))), _text(s.get("target.json", s.get("target.txt")))
+
+
+def _light_rows(job):
+    """Worker: one XML -> (dm_doc, rows). Runs in a process pool."""
+    xml, dm_doc, docmaestro = job
+    import zlib
+    try:
+        payloads = compose(xml, dm_doc, docmaestro=docmaestro)
+    except Exception:
+        return dm_doc, []
+    rows = []
+    for task, samples in payloads.items():
+        for k, s in enumerate(samples):
+            meta, assets = s.get("json") or {}, s.get("assets.json") or {}
+            page = int(meta.get("page_idx", -1))
+            pages = [p["page_idx"] for p in assets.get("page_images", [])]
+            figs = [p["src"] for p in assets.get("figure_images", [])]
+            keep = zlib.crc32(s.get("__key__", "").encode()) % LIGHT_MOD == 0
+            inp, tgt = _io(s) if keep else (None, None)
+            rows.append((task, page, k, None if pages == [page] else json.dumps(pages),
+                         json.dumps(figs) if figs else None, _region(meta), inp, tgt))
+    return dm_doc, rows
+
+
+def import_xml(roots, zips=None, workers=8, docmaestro=None):
+    """Light import: compose every document's tasks from DocMaestro XML (roots/<collection>/<stem>/<stem>_*.xml),
+    keep the index, not the texts. zips: TSV zip<TAB>collection<TAB>stem, to read figure crops from the zips."""
+    from multiprocessing import Pool
+    by_key, by_stem = path_lookup()
+    zip_of = {}
+    if zips:
+        for line in open(zips, encoding="utf-8"):
+            z, coll, stem = line.rstrip("\n").split("\t")
+            zip_of[_norm(f"{coll}/{stem}")] = z
+    jobs, paths, missing = [], {}, 0
+    for r in map(Path, roots):
+        for x in sorted(r.glob("*/*/*.xml")):
+            dm_doc = x.parent.relative_to(r).as_posix()
+            path = by_key.get(_norm(dm_doc)) or by_stem.get(_norm(Path(dm_doc).name))
+            if path is None:
+                missing += 1
+                continue
+            paths[dm_doc] = (path, str(x))
+            jobs.append((str(x), dm_doc, docmaestro))
+    print(f"{len(jobs)} documents to compose ({missing} match no PDF in the catalogue)", flush=True)
+    tmp = DB.with_suffix(".tmp.sqlite")
+    tmp.unlink(missing_ok=True)
+    con = sqlite3.connect(tmp)
+    con.executescript(LIGHT_SCHEMA)
+    con.execute("PRAGMA journal_mode=OFF")
+    con.execute("PRAGMA synchronous=OFF")
+    t0, n_tasks, counts = time.time(), 0, {}
+    with Pool(workers) as pool:
+        for i, (dm_doc, rows) in enumerate(pool.imap_unordered(_light_rows, jobs, chunksize=8), 1):
+            path, xml = paths[dm_doc]
+            doc = con.execute("INSERT INTO tdocs(path, dm_doc, xml, zip) VALUES (?,?,?,?)",
+                              (path, dm_doc, xml, zip_of.get(_norm(dm_doc)))).lastrowid
+            con.executemany("INSERT INTO tlight(doc,task,page,ord,pages,figures,region,input,target) "
+                            "VALUES (?,?,?,?,?,?,?,?,?)", [(doc, *r) for r in rows])
+            n_tasks += len(rows)
+            for r in rows:
+                counts[r[0]] = counts.get(r[0], 0) + 1
+            if i % 2000 == 0:
+                con.commit()
+                print(f"{i}/{len(jobs)} documents, {n_tasks} tasks, {time.time() - t0:.0f}s", flush=True)
+    con.executemany("INSERT INTO tcounts VALUES (?,?)", sorted(counts.items()))
+    con.executemany("INSERT INTO meta VALUES (?,?)", [("mode", "light"), ("source", " ".join(map(str, roots))),
+                                                     ("crops", ""), ("docmaestro", str(docmaestro or "")),
+                                                     ("t", str(time.time()))])
+    con.commit()
+    con.close()
+    os.replace(tmp, DB)
+    print(f"{n_tasks} tasks from {len(jobs)} documents -> {DB} in {time.time() - t0:.0f}s")
+
+
+_CACHE = {}
+
+
+def doc_payloads(xml, dm_doc, only=None, docmaestro=None):
+    """Composed tasks of one document, cached (the viewer asks for the same document repeatedly)."""
+    key = (xml, only)
+    if key not in _CACHE:
+        if len(_CACHE) > 64:
+            _CACHE.clear()
+        _CACHE[key] = compose(xml, dm_doc, only=[only] if only else None, docmaestro=docmaestro)
+    return _CACHE[key]
+
+
+def task_text(xml, dm_doc, task, ord_, docmaestro=None):
+    """-> (input, target) of the ord_-th task of this type in the document, regenerated from its XML."""
+    samples = doc_payloads(xml, dm_doc, only=task, docmaestro=docmaestro).get(task, [])
+    return _io(samples[ord_]) if 0 <= ord_ < len(samples) else ("", "")
+
+
 MAP_MOD = 32         # 1 task in 32 is placed on the map, like the figure map (topics.IMG_MAP_MOD)
 K_TASKS = 30
 MIN_WORDS_CHARS = 20  # a task needs this much text (outside tags/JSON) to be placed on the map
@@ -228,7 +392,9 @@ def fit_map(gpu=None):
         dev = setup(gpu)
     t0 = time.time()
     con = connect()
-    rows = con.execute(f"SELECT id, task, input, target FROM tasks WHERE id % {MAP_MOD} = 0 ORDER BY id").fetchall()
+    light = con.execute("SELECT 1 FROM sqlite_master WHERE name='tlight'").fetchone()
+    rows = con.execute("SELECT id, task, input, target FROM tlight WHERE input IS NOT NULL ORDER BY id" if light else
+                       f"SELECT id, task, input, target FROM tasks WHERE id % {MAP_MOD} = 0 ORDER BY id").fetchall()
     if not rows:
         raise SystemExit("no tasks imported yet: run --import first")
     n_all = len(rows)
@@ -264,15 +430,21 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--import", dest="src", help="DocMaestro --json-out directory")
     ap.add_argument("--crops", help="DocMaestro extraction tree holding <doc_id>/images/... (to show figure crops)")
+    ap.add_argument("--from-xml", nargs="+", help="light import: DocMaestro XML roots (<collection>/<stem>/*.xml)")
+    ap.add_argument("--zips", help="with --from-xml: TSV zip<TAB>collection<TAB>stem, to show figure crops from the zips")
+    ap.add_argument("--docmaestro", help="DocMaestro checkout (default: $PDFATLAS_DOCMAESTRO or ~/DocMaestro)")
+    ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--map", action="store_true", help="(re)build the tasks map; after every --import")
     ap.add_argument("--gpu", type=int, help="GPU for --map (physical index); default: CPU")
     a = ap.parse_args()
     if not C.CATALOG.exists():
         raise SystemExit(f"no catalogue in {C.WORK}: build the index first")
-    if not a.src and not a.map:
-        ap.error("give --import DIR, --map, or both")
+    if not a.src and not a.map and not a.from_xml:
+        ap.error("give --import DIR, --from-xml ROOT..., --map, or both")
     if a.src:
         import_tasks(a.src, a.crops)
+    if a.from_xml:
+        import_xml(a.from_xml, a.zips, a.workers, a.docmaestro)
     if a.map:
         fit_map(a.gpu)
 
